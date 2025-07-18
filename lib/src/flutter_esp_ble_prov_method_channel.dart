@@ -45,6 +45,21 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
   }
 
   @override
+  Future<String?> customConfigure(
+      String deviceName, String proofOfPossession, String path, String data, String ssid, String passphrase) async {
+    final args = {
+      'deviceName': deviceName,
+      'proofOfPossession': proofOfPossession,
+      'path': path,
+      'data': data,
+      'ssid': ssid,
+      'passphrase': passphrase
+    };
+    return await methodChannel.invokeMethod<String?>(
+        'customConfigure', args);
+  }
+
+  @override
   Future<bool?> provisionWifi(String deviceName, String proofOfPossession,
       String ssid, String passphrase) async {
     final args = {

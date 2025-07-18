@@ -12,10 +12,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.Nullable
 import androidx.core.app.ActivityCompat
 import com.espressif.provisioning.*
 import com.espressif.provisioning.listeners.BleScanListener
 import com.espressif.provisioning.listeners.ProvisionListener
+import com.espressif.provisioning.listeners.ResponseListener
 import com.espressif.provisioning.listeners.WiFiScanListener
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -28,6 +30,7 @@ import io.flutter.plugin.common.PluginRegistry
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
+import java.lang.Exception
 
 
 /**
@@ -143,6 +146,7 @@ class Boss {
   // Method names as called from Flutter across the channel.
   private val scanBleMethod = "scanBleDevices"
   private val scanWifiMethod = "scanWifiNetworks"
+  private val customConfigureMethod = "customConfigure"
   private val provisionWifiMethod = "provisionWifi"
   private val platformVersionMethod = "getPlatformVersion"
 
@@ -160,6 +164,7 @@ class Boss {
   private val permissionManager: PermissionManager = PermissionManager(this)
   private val bleScanner: BleScanManager = BleScanManager(this)
   private val wifiScanner: WifiScanManager = WifiScanManager(this)
+  private val customConfigurer: CustomConfigurationManager = CustomConfigurationManager(this)
   private val wifiProvisioner: WifiProvisionManager = WifiProvisionManager(this)
 
   private lateinit var platformContext: Context
@@ -204,6 +209,7 @@ class Boss {
       when (call.method) {
         platformVersionMethod -> getPlatformVersion(ctx)
         scanBleMethod -> bleScanner.call(ctx)
+        customConfigureMethod -> customConfigurer.call(ctx)
         scanWifiMethod -> wifiScanner.call(ctx)
         provisionWifiMethod -> wifiProvisioner.call(ctx)
         else -> result.notImplemented()
@@ -242,7 +248,10 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
 
     boss.espManager.searchBleEspDevices(prefix, object : BleScanListener {
       override fun scanStartFailed() {
-        TODO("Not yet implemented")
+        // TODO("Not yet implemented")
+        // Check bluetooth is enabled on device.
+        boss.e("scanStartFailed")
+        ctx.result.error("20","scanStartFailed", null)
       }
 
       override fun onPeripheralFound(device: BluetoothDevice?, scanResult: ScanResult?) {
@@ -257,7 +266,9 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
       }
 
       override fun onFailure(e: java.lang.Exception?) {
-        TODO("Not yet implemented")
+        //TODO("Not yet implemented")
+        boss.e("scan onFailure")
+        ctx.result.error("21",e?.localizedMessage, null)
       }
 
     })
@@ -294,6 +305,41 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
   }
 }
 
+class CustomConfigurationManager(boss: Boss) : ActionManager(boss) {
+  override fun call(ctx: CallContext) {
+    boss.e("customConfigure ${ctx.call.arguments}")
+    val path = ctx.arg("path") ?: return
+    val data = ctx.arg("data") ?: return
+    val deviceName = ctx.arg("deviceName") ?: return
+    val proofOfPossession = ctx.arg("proofOfPossession") ?: return
+    val conn = boss.connector(deviceName) ?: return
+
+    boss.connect(conn, proofOfPossession) { esp ->
+      boss.d("configure: start")
+      esp.sendDataToCustomEndPoint(path, data.toByteArray(Charsets.UTF_8), object : ResponseListener {
+        override fun onSuccess(returnData: ByteArray?) {
+          //TODO("Not yet implemented")
+          if (returnData != null) {
+            val stringResponse = String(returnData, Charsets.UTF_8)
+            boss.d(stringResponse)
+            ctx.result.success(stringResponse)
+          } else {
+            ctx.result.error("20", "error", null)
+          }
+          esp.disconnectDevice()
+        }
+
+        override fun onFailure(e: Exception?) {
+          //boss.e(e.localizedMessage)
+          //TODO("Not yet implemented")
+          ctx.result.error("", "error: Failed to configure device. path: ${path}, data: ${data} ", null)
+          esp.disconnectDevice()
+        }
+      })
+    }
+  }
+
+}
 
 class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
   override fun call(ctx: CallContext) {

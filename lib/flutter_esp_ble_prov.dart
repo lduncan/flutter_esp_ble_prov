@@ -21,6 +21,14 @@ class FlutterEspBleProv {
         .scanWifiNetworks(deviceName, proofOfPossession);
   }
 
+  /// Send custom configuration data for
+  /// the named device [deviceName] and [proofOfPossession] string.
+  Future<String?> customConfigure(String deviceName, String proofOfPossession,
+      String path, String data, String ssid, String passphrase) {
+    return FlutterEspBleProvPlatform.instance
+        .customConfigure(deviceName, proofOfPossession, path, data, ssid, passphrase);
+  }
+
   /// Provision the named WiFi network at [ssid] with the given [passphrase] for
   /// the named device [deviceName] and [proofOfPossession] string.
   Future<bool?> provisionWifi(String deviceName, String proofOfPossession,
