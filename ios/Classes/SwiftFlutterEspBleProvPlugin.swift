@@ -19,6 +19,8 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let provisionService = BLEProvisionService(result: result);
         let arguments = call.arguments as! [String: Any]
+        // Security 2 only; NSNull when the Dart side passes null.
+        let username = arguments["username"] as? String
         
         if(call.method == SCAN_BLE_DEVICES) {
             let prefix = arguments["prefix"] as! String
@@ -28,7 +30,7 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
         } else if(call.method == SCAN_WIFI_NETWORKS) {
             let deviceName = arguments["deviceName"] as! String
             let proofOfPossession = arguments["proofOfPossession"] as! String
-            provisionService.scanWifiNetworks(deviceName: deviceName, proofOfPossession: proofOfPossession)
+            provisionService.scanWifiNetworks(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username)
         } else if(call.method == CUSTOM_CONFIGURE) {
             let deviceName = arguments["deviceName"] as! String
             let proofOfPossession = arguments["proofOfPossession"] as! String
@@ -42,7 +44,8 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
                 path: path, 
                 data: data,
                 ssid: ssid,
-                passphrase: passphrase
+                passphrase: passphrase,
+                username: username
             )
         } else if (call.method == PROVISION_WIFI) {
             let deviceName = arguments["deviceName"] as! String
@@ -53,7 +56,8 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
                 deviceName: deviceName,
                 proofOfPossession: proofOfPossession,
                 ssid: ssid,
-                passphrase: passphrase
+                passphrase: passphrase,
+                username: username
             )
         } else {
             result("iOS " + UIDevice.current.systemVersion)
@@ -65,9 +69,9 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
 protocol ProvisionService {
     var result: FlutterResult { get }
     func searchDevices(prefix: String) -> Void
-    func scanWifiNetworks(deviceName: String, proofOfPossession: String) -> Void
-    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String) -> Void
-    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String) -> Void
+    func scanWifiNetworks(deviceName: String, proofOfPossession: String, username: String?) -> Void
+    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String, username: String?) -> Void
+    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String, username: String?) -> Void
 }
 
 private class BLEProvisionService: ProvisionService {
@@ -78,7 +82,7 @@ private class BLEProvisionService: ProvisionService {
     }
     
     func searchDevices(prefix: String) {
-        ESPProvisionManager.shared.searchESPDevices(devicePrefix: prefix, transport:.ble, security:.secure) { deviceList, error in
+        ESPProvisionManager.shared.searchESPDevices(devicePrefix: prefix, transport:.ble, security:.secure2) { deviceList, error in
             if(error != nil) {
                 ESPErrorHandler.handle(error: error!, result: self.result)
             }
@@ -88,8 +92,8 @@ private class BLEProvisionService: ProvisionService {
         }
     }
     
-    func scanWifiNetworks(deviceName: String, proofOfPossession: String) {
-        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession) {
+    func scanWifiNetworks(deviceName: String, proofOfPossession: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) {
             device in
             device?.scanWifiList { wifiList, error in
                 if(error != nil) {
@@ -102,8 +106,8 @@ private class BLEProvisionService: ProvisionService {
         }
     }
 
-    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String) {
-        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession) {
+    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) {
             device in
             guard let encodedData = data.data(using: .utf8) else {
                return self.result("error could not encode data")
@@ -138,8 +142,8 @@ private class BLEProvisionService: ProvisionService {
         }
     }
     
-    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String) {
-        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession){
+    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username){
             device in
             device?.provision(ssid: ssid, passPhrase: passphrase) { status in
                 switch status {
@@ -158,8 +162,12 @@ private class BLEProvisionService: ProvisionService {
         }
     }
     
-    private func connect(deviceName: String, proofOfPossession: String, completionHandler: @escaping (ESPDevice?) -> Void) {
-        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure, proofOfPossession: proofOfPossession) { espDevice, error in
+    // The SDK picks Security 0/1/2 from the device's proto-ver response, so
+    // .secure2 here doesn't force it. The username must never be nil: for a
+    // Security 2 device the SDK would then ask a delegate this plugin doesn't
+    // set, and the call would never complete. An empty one fails cleanly.
+    private func connect(deviceName: String, proofOfPossession: String, username: String?, completionHandler: @escaping (ESPDevice?) -> Void) {
+        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure2, proofOfPossession: proofOfPossession, username: username ?? "") { espDevice, error in
             
             if(error != nil) {
                 ESPErrorHandler.handle(error: error!, result: self.result)

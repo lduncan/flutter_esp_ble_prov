@@ -30,10 +30,11 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
 
   @override
   Future<List<String>> scanWifiNetworks(
-      String deviceName, String proofOfPossession) async {
+      String deviceName, String proofOfPossession, {String? username}) async {
     final args = {
       'deviceName': deviceName,
       'proofOfPossession': proofOfPossession,
+      'username': username,
     };
     final raw = await methodChannel.invokeMethod<List<Object?>>(
         'scanWifiNetworks', args);
@@ -46,14 +47,16 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
 
   @override
   Future<String?> customConfigure(
-      String deviceName, String proofOfPossession, String path, String data, String ssid, String passphrase) async {
+      String deviceName, String proofOfPossession, String path, String data, String ssid, String passphrase,
+      {String? username}) async {
     final args = {
       'deviceName': deviceName,
       'proofOfPossession': proofOfPossession,
       'path': path,
       'data': data,
       'ssid': ssid,
-      'passphrase': passphrase
+      'passphrase': passphrase,
+      'username': username,
     };
     return await methodChannel.invokeMethod<String?>(
         'customConfigure', args);
@@ -61,12 +64,13 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
 
   @override
   Future<bool?> provisionWifi(String deviceName, String proofOfPossession,
-      String ssid, String passphrase) async {
+      String ssid, String passphrase, {String? username}) async {
     final args = {
       'deviceName': deviceName,
       'proofOfPossession': proofOfPossession,
       'ssid': ssid,
-      'passphrase': passphrase
+      'passphrase': passphrase,
+      'username': username,
     };
     return await methodChannel.invokeMethod<bool?>('provisionWifi', args);
   }

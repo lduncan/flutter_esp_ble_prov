@@ -32,17 +32,18 @@ abstract class FlutterEspBleProvPlatform extends PlatformInterface {
   }
 
   Future<List<String>> scanWifiNetworks(
-      String deviceName, String proofOfPossession) {
+      String deviceName, String proofOfPossession, {String? username}) {
     throw UnimplementedError('scanWifiNetworks has not been implemented.');
   }
 
   Future<String?> customConfigure(
-      String deviceName, String proofOfPossession, String path, String data, String ssid, String passphrase) {
+      String deviceName, String proofOfPossession, String path, String data, String ssid, String passphrase,
+      {String? username}) {
     throw UnimplementedError('customConfigure has not been implemented.');
   }
 
   Future<bool?> provisionWifi(String deviceName, String proofOfPossession,
-      String ssid, String passphrase) {
+      String ssid, String passphrase, {String? username}) {
     throw UnimplementedError('provisionWifi has not been implemented');
   }
 }
