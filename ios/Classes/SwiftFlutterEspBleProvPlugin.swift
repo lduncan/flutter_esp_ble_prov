@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import ESPProvision
+import CoreBluetooth
 
 public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
     private let SCAN_BLE_DEVICES = "scanBleDevices"
@@ -8,11 +9,16 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
     private let SCAN_WIFI_NETWORKS = "scanWifiNetworks"
     private let CUSTOM_CONFIGURE = "customConfigure"
     private let PROVISION_WIFI = "provisionWifi"
+    private let OPEN_SESSION = "openSession"
+    private let SEND_SESSION_DATA = "sendSessionData"
+    private let CLOSE_SESSION = "closeSession"
     
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "flutter_esp_ble_prov", binaryMessenger: registrar.messenger())
         let instance = SwiftFlutterEspBleProvPlugin()
         registrar.addMethodCallDelegate(instance, channel: channel)
+        let sessionEvents = FlutterEventChannel(name: "flutter_esp_ble_prov/sessions", binaryMessenger: registrar.messenger())
+        sessionEvents.setStreamHandler(BLESessionStore.shared)
     }
     
 
@@ -59,6 +65,22 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
                 passphrase: passphrase,
                 username: username
             )
+        } else if (call.method == OPEN_SESSION) {
+            BLESessionStore.shared.open(
+                deviceName: arguments["deviceName"] as! String,
+                proofOfPossession: arguments["proofOfPossession"] as! String,
+                username: username,
+                result: result
+            )
+        } else if (call.method == SEND_SESSION_DATA) {
+            BLESessionStore.shared.send(
+                deviceName: arguments["deviceName"] as! String,
+                path: arguments["path"] as! String,
+                data: arguments["data"] as! String,
+                result: result
+            )
+        } else if (call.method == CLOSE_SESSION) {
+            BLESessionStore.shared.close(deviceName: arguments["deviceName"] as! String, result: result)
         } else {
             result("iOS " + UIDevice.current.systemVersion)
         }
@@ -185,6 +207,126 @@ private class BLEProvisionService: ProvisionService {
         }
     }
     
+}
+
+// Long-lived sessions with provisioned devices (e.g. a control service), so a
+// run of requests pays for the BLE connection and Security 2 handshake once
+// rather than per request. Method calls arrive on the main thread and SDK
+// callbacks are moved back to it, so `sessions` needs no lock.
+private class BLESessionStore: NSObject, FlutterStreamHandler {
+    static let shared = BLESessionStore()
+
+    private var sessions: [String: ESPDevice] = [:]
+
+    // Sink for session events to Flutter, while it's listening.
+    private var events: FlutterEventSink?
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        self.events = events
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        events = nil
+        return nil
+    }
+
+    func open(deviceName: String, proofOfPossession: String, username: String?, result: @escaping FlutterResult) {
+        if let device = sessions[deviceName], device.isSessionEstablished() {
+            result(nil)
+            return
+        }
+        sessions.removeValue(forKey: deviceName)?.disconnect()
+
+        // The SDK can report a connection status more than once, but a
+        // FlutterResult may only be called once.
+        var finished = false
+        func finish(_ value: Any?, session: ESPDevice? = nil) {
+            DispatchQueue.main.async {
+                if finished { return }
+                finished = true
+                if let session = session {
+                    self.sessions[deviceName] = session
+                }
+                result(value)
+            }
+        }
+
+        // As in BLEProvisionService.connect, the username must never be nil.
+        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure2, proofOfPossession: proofOfPossession, username: username ?? "") { espDevice, error in
+            guard let device = espDevice, error == nil else {
+                finish(FlutterError(code: error.map { String($0.code) } ?? "DEVICE_NOT_FOUND", message: error?.description ?? "\(deviceName) not found", details: nil))
+                return
+            }
+            device.bleDelegate = SessionDelegate(deviceName: deviceName, device: device)
+            device.connect { status in
+                switch status {
+                case .connected:
+                    finish(nil, session: device)
+                case let .failedToConnect(error):
+                    finish(FlutterError(code: String(error.code), message: error.description, details: nil))
+                default:
+                    finish(FlutterError(code: "DEVICE_DISCONNECTED", message: nil, details: nil))
+                }
+            }
+        }
+    }
+
+    func send(deviceName: String, path: String, data: String, result: @escaping FlutterResult) {
+        guard let device = sessions[deviceName], device.isSessionEstablished() else {
+            result(FlutterError(code: "NO_SESSION", message: "No open session with \(deviceName)", details: nil))
+            return
+        }
+        guard let encodedData = data.data(using: .utf8) else {
+            result(FlutterError(code: "ENCODING_FAILED", message: "Could not encode data", details: nil))
+            return
+        }
+        device.sendData(path: path, data: encodedData) { response, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    result(FlutterError(code: "SEND_FAILED", message: error.description, details: nil))
+                } else {
+                    result(response.flatMap { String(data: $0, encoding: .utf8) })
+                }
+            }
+        }
+    }
+
+    func close(deviceName: String, result: @escaping FlutterResult) {
+        sessions.removeValue(forKey: deviceName)?.disconnect()
+        result(nil)
+    }
+
+    // Forgets a session once its device disconnects, unless it has already
+    // been replaced.
+    fileprivate func dropSession(deviceName: String, device: ESPDevice) {
+        if sessions[deviceName] === device {
+            sessions.removeValue(forKey: deviceName)
+            events?(["deviceName": deviceName, "event": "disconnected"])
+        }
+    }
+}
+
+// Holds its device weakly: the device holds this delegate strongly.
+private class SessionDelegate: ESPBLEDelegate {
+    let deviceName: String
+    weak var device: ESPDevice?
+
+    init(deviceName: String, device: ESPDevice) {
+        self.deviceName = deviceName
+        self.device = device
+    }
+
+    func peripheralConnected() {}
+
+    func peripheralDisconnected(peripheral: CBPeripheral, error: Error?) {
+        DispatchQueue.main.async {
+            guard let device = self.device else { return }
+            BLESessionStore.shared.dropSession(deviceName: self.deviceName, device: device)
+        }
+    }
+
+    func peripheralFailedToConnect(peripheral: CBPeripheral?, error: Error?) {}
 }
 
 private class ESPErrorHandler {

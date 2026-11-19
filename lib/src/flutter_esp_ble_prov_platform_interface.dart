@@ -46,4 +46,21 @@ abstract class FlutterEspBleProvPlatform extends PlatformInterface {
       String ssid, String passphrase, {String? username}) {
     throw UnimplementedError('provisionWifi has not been implemented');
   }
+
+  Future<void> openSession(String deviceName, String proofOfPossession,
+      {String? username}) {
+    throw UnimplementedError('openSession has not been implemented');
+  }
+
+  Future<String?> sendSessionData(String deviceName, String path, String data) {
+    throw UnimplementedError('sendSessionData has not been implemented');
+  }
+
+  Future<void> closeSession(String deviceName) {
+    throw UnimplementedError('closeSession has not been implemented');
+  }
+
+  Stream<String> get sessionDisconnects {
+    throw UnimplementedError('sessionDisconnects has not been implemented');
+  }
 }

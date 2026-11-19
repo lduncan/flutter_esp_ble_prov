@@ -37,6 +37,39 @@ class FlutterEspBleProv {
         .provisionWifi(deviceName, proofOfPossession, ssid, passphrase, username: username);
   }
 
+  /// Connects to [deviceName] and starts a security session that stays open
+  /// for [sendSessionData] until [closeSession] or the device disconnects.
+  ///
+  /// This avoids a new connection and handshake per request. On Android the
+  /// device must first be found by [scanBleDevices], and only one session is
+  /// open at a time: opening another, or any other call that connects, closes
+  /// it.
+  Future<void> openSession(String deviceName, String proofOfPossession,
+      {String? username}) {
+    return FlutterEspBleProvPlatform.instance
+        .openSession(deviceName, proofOfPossession, username: username);
+  }
+
+  /// Sends [data] to the custom endpoint [path] over the open session with
+  /// [deviceName] and returns the response. Throws a [PlatformException] with
+  /// code `NO_SESSION` if there is no session, e.g. after a disconnect.
+  Future<String?> sendSessionData(String deviceName, String path, String data) {
+    return FlutterEspBleProvPlatform.instance
+        .sendSessionData(deviceName, path, data);
+  }
+
+  /// Names of devices whose open session ended without [closeSession]: the
+  /// device disconnected, or (on Android) another call needed the
+  /// connection.
+  Stream<String> get sessionDisconnects {
+    return FlutterEspBleProvPlatform.instance.sessionDisconnects;
+  }
+
+  /// Closes the session with [deviceName], if there is one.
+  Future<void> closeSession(String deviceName) {
+    return FlutterEspBleProvPlatform.instance.closeSession(deviceName);
+  }
+
   /// Returns the native platform version
   Future<String?> getPlatformVersion() {
     return FlutterEspBleProvPlatform.instance.getPlatformVersion();

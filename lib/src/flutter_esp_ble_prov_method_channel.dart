@@ -9,6 +9,16 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
   @visibleForTesting
   final methodChannel = const MethodChannel('flutter_esp_ble_prov');
 
+  /// Session events from the native platform.
+  @visibleForTesting
+  final sessionEventChannel = const EventChannel('flutter_esp_ble_prov/sessions');
+
+  late final Stream<String> _sessionDisconnects = sessionEventChannel
+      .receiveBroadcastStream()
+      .map((event) => Map<String, Object?>.from(event as Map))
+      .where((event) => event['event'] == 'disconnected')
+      .map((event) => event['deviceName'] as String);
+
   @override
   Future<String?> getPlatformVersion() async {
     final version =
@@ -73,5 +83,32 @@ class MethodChannelFlutterEspBleProv extends FlutterEspBleProvPlatform {
       'username': username,
     };
     return await methodChannel.invokeMethod<bool?>('provisionWifi', args);
+  }
+
+  @override
+  Future<void> openSession(String deviceName, String proofOfPossession,
+      {String? username}) async {
+    final args = {
+      'deviceName': deviceName,
+      'proofOfPossession': proofOfPossession,
+      'username': username,
+    };
+    await methodChannel.invokeMethod<void>('openSession', args);
+  }
+
+  @override
+  Future<String?> sendSessionData(
+      String deviceName, String path, String data) async {
+    final args = {'deviceName': deviceName, 'path': path, 'data': data};
+    return await methodChannel.invokeMethod<String?>('sendSessionData', args);
+  }
+
+  @override
+  Stream<String> get sessionDisconnects => _sessionDisconnects;
+
+  @override
+  Future<void> closeSession(String deviceName) async {
+    final args = {'deviceName': deviceName};
+    await methodChannel.invokeMethod<void>('closeSession', args);
   }
 }
