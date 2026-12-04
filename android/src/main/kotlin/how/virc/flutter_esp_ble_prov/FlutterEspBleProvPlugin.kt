@@ -272,6 +272,12 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
     boss.d("searchBleEspDevices: start")
     val prefix = ctx.arg("prefix") ?: return
 
+    // The library scans for a fixed time. When asked for one device by its
+    // full name (a control session), stop as soon as it's seen; stopping
+    // reports scanCompleted, so the result is sent once only.
+    var stopped = false
+    var answered = false
+
     boss.espManager.searchBleEspDevices(prefix, object : BleScanListener {
       override fun scanStartFailed() {
         // TODO("Not yet implemented")
@@ -284,9 +290,15 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
         device ?: return
         scanResult ?: return
         boss.devices.put(device.name, BleConnector(device, scanResult))
+        if (!stopped && device.name == prefix) {
+          stopped = true
+          boss.espManager.stopBleScan()
+        }
       }
 
       override fun scanCompleted() {
+        if (answered) return
+        answered = true
         ctx.result.success(ArrayList<String>(boss.devices.keys))
         boss.d("searchBleEspDevices: scanComplete")
       }
