@@ -255,7 +255,7 @@ private class BLESessionStore: NSObject, FlutterStreamHandler {
         // The SDK can report a connection status more than once, but a
         // FlutterResult may only be called once.
         var finished = false
-        func finish(_ value: Any?, session: ESPDevice? = nil) {
+        let finish: (Any?, ESPDevice?) -> Void = { value, session in
             DispatchQueue.main.async {
                 if finished { return }
                 finished = true
@@ -266,22 +266,85 @@ private class BLESessionStore: NSObject, FlutterStreamHandler {
             }
         }
 
+        // A device found by an earlier scan is connected to directly, which
+        // skips the SDK's fixed 5 s scan. If that fails quickly (e.g. its
+        // GATT table changed), scan for it again; if it doesn't answer within
+        // knownConnectLimit, it's out of range and a scan wouldn't find it.
+        if let device = known[deviceName] {
+            let attempt = UUID()
+            knownAttempt[deviceName] = attempt
+            let timeout = DispatchWorkItem {
+                guard self.knownAttempt[deviceName] == attempt else { return }
+                self.knownAttempt.removeValue(forKey: deviceName)
+                device.disconnect()
+                finish(FlutterError(code: "DEVICE_NOT_FOUND", message: "\(deviceName) did not answer", details: nil), nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + knownConnectLimit, execute: timeout)
+            connectForControl(device, deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) { error in
+                DispatchQueue.main.async {
+                    guard self.knownAttempt[deviceName] == attempt else { return }
+                    self.knownAttempt.removeValue(forKey: deviceName)
+                    timeout.cancel()
+                    if error != nil {
+                        if self.known[deviceName] === device {
+                            self.known.removeValue(forKey: deviceName)
+                        }
+                        self.scanAndConnect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username, finish: finish)
+                    } else {
+                        finish(nil, device)
+                    }
+                }
+            }
+            return
+        }
+        scanAndConnect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username, finish: finish)
+    }
+
+    // Devices found by a scan, by name, so later sessions can reconnect
+    // without scanning (SDK 3.2's post-provision local control).
+    private var known: [String: ESPDevice] = [:]
+    // The direct connection in progress per name, so a late callback from an
+    // abandoned one is ignored.
+    private var knownAttempt: [String: UUID] = [:]
+    private let knownConnectLimit: TimeInterval = 10
+
+    private func scanAndConnect(deviceName: String, proofOfPossession: String, username: String?, finish: @escaping (Any?, ESPDevice?) -> Void) {
         // As in BLEProvisionService.connect, the username must never be nil.
         ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure2, proofOfPossession: proofOfPossession, username: username ?? "") { espDevice, error in
             guard let device = espDevice, error == nil else {
-                finish(FlutterError(code: error.map { String($0.code) } ?? "DEVICE_NOT_FOUND", message: error?.description ?? "\(deviceName) not found", details: nil))
+                finish(FlutterError(code: error.map { String($0.code) } ?? "DEVICE_NOT_FOUND", message: error?.description ?? "\(deviceName) not found", details: nil), nil)
                 return
             }
-            device.bleDelegate = SessionDelegate(deviceName: deviceName, device: device)
-            device.connect { status in
-                switch status {
-                case .connected:
-                    finish(nil, session: device)
-                case let .failedToConnect(error):
-                    finish(FlutterError(code: String(error.code), message: error.description, details: nil))
-                default:
-                    finish(FlutterError(code: "DEVICE_DISCONNECTED", message: nil, details: nil))
+            self.connectForControl(device, deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) { error in
+                DispatchQueue.main.async {
+                    if let error = error {
+                        finish(error, nil)
+                    } else {
+                        self.known[deviceName] = device
+                        finish(nil, device)
+                    }
                 }
+            }
+        }
+    }
+
+    // Connects and sets up the Security 2 session. Calls back once, with nil
+    // on success.
+    private func connectForControl(_ device: ESPDevice, deviceName: String, proofOfPossession: String, username: String?, completion: @escaping (FlutterError?) -> Void) {
+        device.proofOfPossession = proofOfPossession
+        device.username = username ?? ""
+        device.bleDelegate = SessionDelegate(deviceName: deviceName, device: device)
+        var called = false
+        device.connectBleForLocalControl { status in
+            if called { return }
+            called = true
+            switch status {
+            case .connected:
+                completion(nil)
+            case let .failedToConnect(error):
+                completion(FlutterError(code: String(error.code), message: error.description, details: nil))
+            default:
+                completion(FlutterError(code: "DEVICE_DISCONNECTED", message: nil, details: nil))
             }
         }
     }
