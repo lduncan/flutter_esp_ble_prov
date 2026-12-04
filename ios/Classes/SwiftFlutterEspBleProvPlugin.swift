@@ -107,10 +107,24 @@ private class BLEProvisionService: ProvisionService {
         ESPProvisionManager.shared.searchESPDevices(devicePrefix: prefix, transport:.ble, security:.secure2) { deviceList, error in
             if(error != nil) {
                 ESPErrorHandler.handle(error: error!, result: self.result)
+                return
             }
-            self.result(deviceList?.map({ (device: ESPDevice) -> String in
-                return device.name
-            }))
+            // ESPProvision matches the prefix against the advertised local name,
+            // falling back to peripheral.name when an advertisement arrives
+            // without one. peripheral.name is the GAP name iOS cached from the
+            // last connection, so a device set up from this phone keeps
+            // matching "PROV_" after it renames itself (e.g. to its control
+            // service name) and shows up as provisionable. The name is only in
+            // the scan response, which often arrives after the advertisement.
+            // Only trust the name the device is advertising now.
+            let lowerPrefix = prefix.lowercased()
+            let advertising = (deviceList ?? []).filter { device in
+                guard let localName = device.advertisementData?[CBAdvertisementDataLocalNameKey] as? String else {
+                    return false
+                }
+                return localName.lowercased().hasPrefix(lowerPrefix)
+            }
+            self.result(advertising.map { $0.name })
         }
     }
     
