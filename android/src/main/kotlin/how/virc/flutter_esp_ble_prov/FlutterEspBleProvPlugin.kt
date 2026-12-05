@@ -12,14 +12,17 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.Nullable
 import androidx.core.app.ActivityCompat
 import com.espressif.provisioning.*
 import com.espressif.provisioning.listeners.BleScanListener
 import com.espressif.provisioning.listeners.ProvisionListener
+import com.espressif.provisioning.listeners.ResponseListener
 import com.espressif.provisioning.listeners.WiFiScanListener
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
@@ -28,6 +31,7 @@ import io.flutter.plugin.common.PluginRegistry
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
+import java.lang.Exception
 
 
 /**
@@ -65,6 +69,11 @@ class CallContext(val call: MethodCall, val result: Result) {
     }
     return v
   }
+
+  /**
+   * The Security 2 username, or "" when not provided (Security 0/1 ignore it).
+   */
+  fun username(): String = call.argument<String>("username") ?: ""
 
 }
 
@@ -143,7 +152,11 @@ class Boss {
   // Method names as called from Flutter across the channel.
   private val scanBleMethod = "scanBleDevices"
   private val scanWifiMethod = "scanWifiNetworks"
+  private val customConfigureMethod = "customConfigure"
   private val provisionWifiMethod = "provisionWifi"
+  private val openSessionMethod = "openSession"
+  private val sendSessionDataMethod = "sendSessionData"
+  private val closeSessionMethod = "closeSession"
   private val platformVersionMethod = "getPlatformVersion"
 
   /**
@@ -160,7 +173,14 @@ class Boss {
   private val permissionManager: PermissionManager = PermissionManager(this)
   private val bleScanner: BleScanManager = BleScanManager(this)
   private val wifiScanner: WifiScanManager = WifiScanManager(this)
+  private val customConfigurer: CustomConfigurationManager = CustomConfigurationManager(this)
   private val wifiProvisioner: WifiProvisionManager = WifiProvisionManager(this)
+  private val sessionManager: SessionManager = SessionManager(this)
+
+  /**
+   * Sink for session events to Flutter, while it's listening.
+   */
+  var sessionEvents: EventChannel.EventSink? = null
 
   private lateinit var platformContext: Context
   lateinit var platformActivity: Activity
@@ -179,9 +199,16 @@ class Boss {
   /**
    * Connect to a named device with proofOfPossession string, and once connected, execute the
    * callback.
+   *
+   * The SDK replaces the security type with the device's sec_ver (and Security 2 patch version)
+   * from proto-ver when the session starts; SECURITY_2 here only applies to devices that report
+   * neither, and then falls back to SECURITY_1.
    */
-  fun connect(conn: BleConnector, proofOfPossession: String, onConnectCallback: (ESPDevice) -> Unit) {
-    val esp = espManager.createESPDevice(ESPConstants.TransportType.TRANSPORT_BLE, ESPConstants.SecurityType.SECURITY_1)
+  fun connect(conn: BleConnector, proofOfPossession: String, username: String, onConnectCallback: (ESPDevice) -> Unit) {
+    // Connection events don't say which device they're for, so an open session would take this
+    // connection's disconnect as its own.
+    sessionManager.closeAll(notify = true)
+    val esp = espManager.createESPDevice(ESPConstants.TransportType.TRANSPORT_BLE, ESPConstants.SecurityType.SECURITY_2)
     EventBus.getDefault().register(object {
       @Subscribe(threadMode = ThreadMode.MAIN)
       fun onEvent(event: DeviceConnectionEvent) {
@@ -190,6 +217,7 @@ class Boss {
           ESPConstants.EVENT_DEVICE_CONNECTED -> {
             EventBus.getDefault().unregister(this)
             esp.proofOfPossession = proofOfPossession
+            esp.userName = username
             onConnectCallback(esp)
           }
         }
@@ -204,8 +232,12 @@ class Boss {
       when (call.method) {
         platformVersionMethod -> getPlatformVersion(ctx)
         scanBleMethod -> bleScanner.call(ctx)
+        customConfigureMethod -> customConfigurer.call(ctx)
         scanWifiMethod -> wifiScanner.call(ctx)
         provisionWifiMethod -> wifiProvisioner.call(ctx)
+        openSessionMethod -> sessionManager.open(ctx)
+        sendSessionDataMethod -> sessionManager.send(ctx)
+        closeSessionMethod -> sessionManager.close(ctx)
         else -> result.notImplemented()
       }
     })
@@ -242,7 +274,10 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
 
     boss.espManager.searchBleEspDevices(prefix, object : BleScanListener {
       override fun scanStartFailed() {
-        TODO("Not yet implemented")
+        // TODO("Not yet implemented")
+        // Check bluetooth is enabled on device.
+        boss.e("scanStartFailed")
+        ctx.result.error("20","scanStartFailed", null)
       }
 
       override fun onPeripheralFound(device: BluetoothDevice?, scanResult: ScanResult?) {
@@ -257,7 +292,9 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
       }
 
       override fun onFailure(e: java.lang.Exception?) {
-        TODO("Not yet implemented")
+        //TODO("Not yet implemented")
+        boss.e("scan onFailure")
+        ctx.result.error("21",e?.localizedMessage, null)
       }
 
     })
@@ -271,7 +308,7 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
     val proofOfPossession = ctx.arg("proofOfPossession") ?: return
     val conn = boss.connector(name) ?: return
     boss.d("esp connect: start")
-    boss.connect(conn, proofOfPossession) { esp ->
+    boss.connect(conn, proofOfPossession, ctx.username()) { esp ->
       boss.d("scanNetworks: start")
       esp.scanNetworks(object : WiFiScanListener {
         override fun onWifiListReceived(wifiList: ArrayList<WiFiAccessPoint>?) {
@@ -294,6 +331,41 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
   }
 }
 
+class CustomConfigurationManager(boss: Boss) : ActionManager(boss) {
+  override fun call(ctx: CallContext) {
+    boss.e("customConfigure ${ctx.call.arguments}")
+    val path = ctx.arg("path") ?: return
+    val data = ctx.arg("data") ?: return
+    val deviceName = ctx.arg("deviceName") ?: return
+    val proofOfPossession = ctx.arg("proofOfPossession") ?: return
+    val conn = boss.connector(deviceName) ?: return
+
+    boss.connect(conn, proofOfPossession, ctx.username()) { esp ->
+      boss.d("configure: start")
+      esp.sendDataToCustomEndPoint(path, data.toByteArray(Charsets.UTF_8), object : ResponseListener {
+        override fun onSuccess(returnData: ByteArray?) {
+          //TODO("Not yet implemented")
+          if (returnData != null) {
+            val stringResponse = String(returnData, Charsets.UTF_8)
+            boss.d(stringResponse)
+            ctx.result.success(stringResponse)
+          } else {
+            ctx.result.error("20", "error", null)
+          }
+          esp.disconnectDevice()
+        }
+
+        override fun onFailure(e: Exception?) {
+          //boss.e(e.localizedMessage)
+          //TODO("Not yet implemented")
+          ctx.result.error("", "error: Failed to configure device. path: ${path}, data: ${data} ", null)
+          esp.disconnectDevice()
+        }
+      })
+    }
+  }
+
+}
 
 class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
   override fun call(ctx: CallContext) {
@@ -304,7 +376,7 @@ class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
     val proofOfPossession = ctx.arg("proofOfPossession") ?: return
     val conn = boss.connector(deviceName) ?: return
 
-    boss.connect(conn, proofOfPossession) { esp ->
+    boss.connect(conn, proofOfPossession, ctx.username()) { esp ->
       boss.d("provision: start")
       esp.provision(ssid, passphrase, object : ProvisionListener {
         override fun createSessionFailed(e: java.lang.Exception?) {
@@ -351,24 +423,180 @@ class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
 }
 
 
+/**
+ * A long-lived session with a provisioned device (e.g. its control service), so a run of requests
+ * pays for the BLE connection and Security 2 handshake once rather than per request.
+ *
+ * DeviceConnectionEvents don't identify their device, so only one session is open at a time and a
+ * disconnect is taken to be its own. Results are posted to the main thread, and [sessions] is only
+ * touched there.
+ */
+class SessionManager(val boss: Boss) {
+
+  private val sessions = mutableMapOf<String, ESPDevice>()
+  private var subscriber: Any? = null
+  private val main = Handler(Looper.getMainLooper())
+
+  private fun subscribe(s: Any) {
+    unsubscribe()
+    subscriber = s
+    EventBus.getDefault().register(s)
+  }
+
+  private fun unsubscribe() {
+    subscriber?.let { EventBus.getDefault().unregister(it) }
+    subscriber = null
+  }
+
+  fun open(ctx: CallContext) {
+    val name = ctx.arg("deviceName") ?: return
+    val proofOfPossession = ctx.arg("proofOfPossession") ?: return
+    if (sessions.containsKey(name)) {
+      ctx.result.success(null)
+      return
+    }
+    closeAll()
+    val conn = boss.connector(name)
+    if (conn == null) {
+      ctx.result.error("DEVICE_NOT_FOUND", "$name has not been found by a scan", null)
+      return
+    }
+
+    val esp = boss.espManager.createESPDevice(ESPConstants.TransportType.TRANSPORT_BLE, ESPConstants.SecurityType.SECURITY_2)
+    var pending = true
+
+    fun fail(code: String, message: String) {
+      if (!pending) return
+      pending = false
+      unsubscribe()
+      esp.disconnectDevice()
+      ctx.result.error(code, message, null)
+    }
+
+    subscribe(object {
+      @Subscribe(threadMode = ThreadMode.MAIN)
+      fun onEvent(event: DeviceConnectionEvent) {
+        boss.d("session bus event ${event.eventType}")
+        when (event.eventType) {
+          ESPConstants.EVENT_DEVICE_CONNECTED -> {
+            if (!pending) return
+            esp.proofOfPossession = proofOfPossession
+            esp.userName = ctx.username()
+            esp.initSession(object : ResponseListener {
+              override fun onSuccess(returnData: ByteArray?) {
+                main.post {
+                  if (!pending) return@post
+                  pending = false
+                  sessions[name] = esp
+                  ctx.result.success(null)
+                }
+              }
+
+              override fun onFailure(e: Exception?) {
+                main.post { fail("SESSION_FAILED", "Failed to start a session with $name: ${e?.localizedMessage}") }
+              }
+            })
+          }
+          ESPConstants.EVENT_DEVICE_CONNECTION_FAILED -> fail("CONNECT_FAILED", "Failed to connect to $name")
+          ESPConstants.EVENT_DEVICE_DISCONNECTED -> {
+            if (pending) {
+              fail("DEVICE_DISCONNECTED", "$name disconnected")
+            } else if (sessions[name] === esp) {
+              boss.d("session with $name disconnected")
+              sessions.remove(name)
+              unsubscribe()
+              notifyDisconnected(name)
+            }
+          }
+        }
+      }
+    })
+    esp.connectBLEDevice(conn.device, conn.primaryServiceUuid)
+  }
+
+  fun send(ctx: CallContext) {
+    val name = ctx.arg("deviceName") ?: return
+    val path = ctx.arg("path") ?: return
+    val data = ctx.arg("data") ?: return
+    val esp = sessions[name]
+    if (esp == null) {
+      ctx.result.error("NO_SESSION", "No open session with $name", null)
+      return
+    }
+    esp.sendDataToCustomEndPoint(path, data.toByteArray(Charsets.UTF_8), object : ResponseListener {
+      override fun onSuccess(returnData: ByteArray?) {
+        main.post {
+          if (returnData != null) {
+            ctx.result.success(String(returnData, Charsets.UTF_8))
+          } else {
+            ctx.result.error("SEND_FAILED", "No response from $name", null)
+          }
+        }
+      }
+
+      override fun onFailure(e: Exception?) {
+        main.post { ctx.result.error("SEND_FAILED", "Failed to send to $name: ${e?.localizedMessage}", null) }
+      }
+    })
+  }
+
+  fun close(ctx: CallContext) {
+    val name = ctx.arg("deviceName") ?: return
+    sessions.remove(name)?.let {
+      unsubscribe()
+      it.disconnectDevice()
+    }
+    ctx.result.success(null)
+  }
+
+  /**
+   * Closes every session. [notify] reports them as disconnected, for closes Flutter didn't ask for.
+   */
+  fun closeAll(notify: Boolean = false) {
+    unsubscribe()
+    sessions.forEach { (name, esp) ->
+      esp.disconnectDevice()
+      if (notify) notifyDisconnected(name)
+    }
+    sessions.clear()
+  }
+
+  private fun notifyDisconnected(name: String) {
+    main.post { boss.sessionEvents?.success(mapOf("deviceName" to name, "event" to "disconnected")) }
+  }
+}
+
+
 /** FlutterEspBleProvPlugin */
 class FlutterEspBleProvPlugin : FlutterPlugin, MethodCallHandler, ActivityAware, PluginRegistry.ActivityResultListener {
 
   private val logTag = "FlutterEspBleProvChannel"
   private val boss = Boss()
   private lateinit var channel: MethodChannel
+  private lateinit var sessionEventChannel: EventChannel
   private var activityBinding: ActivityPluginBinding? = null
 
   override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     Log.d(logTag, "onAttachedToEngine: $binding")
     channel = MethodChannel(binding.binaryMessenger, "flutter_esp_ble_prov")
     channel.setMethodCallHandler(this)
+    sessionEventChannel = EventChannel(binding.binaryMessenger, "flutter_esp_ble_prov/sessions")
+    sessionEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+      override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        boss.sessionEvents = events
+      }
+
+      override fun onCancel(arguments: Any?) {
+        boss.sessionEvents = null
+      }
+    })
     boss.attachContext(binding.applicationContext)
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     Log.d(logTag, "onDetachedFromEngine: $binding")
     channel.setMethodCallHandler(null)
+    sessionEventChannel.setStreamHandler(null)
   }
 
   override fun onMethodCall(call: MethodCall, result: Result) {

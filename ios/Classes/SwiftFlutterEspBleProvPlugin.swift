@@ -1,30 +1,58 @@
 import Flutter
 import UIKit
 import ESPProvision
+import CoreBluetooth
 
 public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
     private let SCAN_BLE_DEVICES = "scanBleDevices"
+    private let SCAN_PROVISION_QR = "scanProvisionQr"
     private let SCAN_WIFI_NETWORKS = "scanWifiNetworks"
+    private let CUSTOM_CONFIGURE = "customConfigure"
     private let PROVISION_WIFI = "provisionWifi"
+    private let OPEN_SESSION = "openSession"
+    private let SEND_SESSION_DATA = "sendSessionData"
+    private let CLOSE_SESSION = "closeSession"
     
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "flutter_esp_ble_prov", binaryMessenger: registrar.messenger())
         let instance = SwiftFlutterEspBleProvPlugin()
         registrar.addMethodCallDelegate(instance, channel: channel)
+        let sessionEvents = FlutterEventChannel(name: "flutter_esp_ble_prov/sessions", binaryMessenger: registrar.messenger())
+        sessionEvents.setStreamHandler(BLESessionStore.shared)
     }
     
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let provisionService = BLEProvisionService(result: result);
         let arguments = call.arguments as! [String: Any]
+        // Security 2 only; NSNull when the Dart side passes null.
+        let username = arguments["username"] as? String
         
         if(call.method == SCAN_BLE_DEVICES) {
             let prefix = arguments["prefix"] as! String
             provisionService.searchDevices(prefix: prefix)
+        } else if (call.method == SCAN_PROVISION_QR) {
+            //provisionService.
         } else if(call.method == SCAN_WIFI_NETWORKS) {
             let deviceName = arguments["deviceName"] as! String
             let proofOfPossession = arguments["proofOfPossession"] as! String
-            provisionService.scanWifiNetworks(deviceName: deviceName, proofOfPossession: proofOfPossession)
+            provisionService.scanWifiNetworks(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username)
+        } else if(call.method == CUSTOM_CONFIGURE) {
+            let deviceName = arguments["deviceName"] as! String
+            let proofOfPossession = arguments["proofOfPossession"] as! String
+            let path = arguments["path"] as! String
+            let data = arguments["data"] as! String
+            let ssid = arguments["ssid"] as! String
+            let passphrase = arguments["passphrase"] as! String
+            provisionService.customConfigure(
+                deviceName: deviceName, 
+                proofOfPossession: proofOfPossession, 
+                path: path, 
+                data: data,
+                ssid: ssid,
+                passphrase: passphrase,
+                username: username
+            )
         } else if (call.method == PROVISION_WIFI) {
             let deviceName = arguments["deviceName"] as! String
             let proofOfPossession = arguments["proofOfPossession"] as! String
@@ -34,8 +62,25 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
                 deviceName: deviceName,
                 proofOfPossession: proofOfPossession,
                 ssid: ssid,
-                passphrase: passphrase
+                passphrase: passphrase,
+                username: username
             )
+        } else if (call.method == OPEN_SESSION) {
+            BLESessionStore.shared.open(
+                deviceName: arguments["deviceName"] as! String,
+                proofOfPossession: arguments["proofOfPossession"] as! String,
+                username: username,
+                result: result
+            )
+        } else if (call.method == SEND_SESSION_DATA) {
+            BLESessionStore.shared.send(
+                deviceName: arguments["deviceName"] as! String,
+                path: arguments["path"] as! String,
+                data: arguments["data"] as! String,
+                result: result
+            )
+        } else if (call.method == CLOSE_SESSION) {
+            BLESessionStore.shared.close(deviceName: arguments["deviceName"] as! String, result: result)
         } else {
             result("iOS " + UIDevice.current.systemVersion)
         }
@@ -46,8 +91,9 @@ public class SwiftFlutterEspBleProvPlugin: NSObject, FlutterPlugin {
 protocol ProvisionService {
     var result: FlutterResult { get }
     func searchDevices(prefix: String) -> Void
-    func scanWifiNetworks(deviceName: String, proofOfPossession: String) -> Void
-    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String) -> Void
+    func scanWifiNetworks(deviceName: String, proofOfPossession: String, username: String?) -> Void
+    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String, username: String?) -> Void
+    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String, username: String?) -> Void
 }
 
 private class BLEProvisionService: ProvisionService {
@@ -58,18 +104,32 @@ private class BLEProvisionService: ProvisionService {
     }
     
     func searchDevices(prefix: String) {
-        ESPProvisionManager.shared.searchESPDevices(devicePrefix: prefix, transport:.ble, security:.secure) { deviceList, error in
+        ESPProvisionManager.shared.searchESPDevices(devicePrefix: prefix, transport:.ble, security:.secure2) { deviceList, error in
             if(error != nil) {
                 ESPErrorHandler.handle(error: error!, result: self.result)
+                return
             }
-            self.result(deviceList?.map({ (device: ESPDevice) -> String in
-                return device.name
-            }))
+            // ESPProvision matches the prefix against the advertised local name,
+            // falling back to peripheral.name when an advertisement arrives
+            // without one. peripheral.name is the GAP name iOS cached from the
+            // last connection, so a device set up from this phone keeps
+            // matching "PROV_" after it renames itself (e.g. to its control
+            // service name) and shows up as provisionable. The name is only in
+            // the scan response, which often arrives after the advertisement.
+            // Only trust the name the device is advertising now.
+            let lowerPrefix = prefix.lowercased()
+            let advertising = (deviceList ?? []).filter { device in
+                guard let localName = device.advertisementData?[CBAdvertisementDataLocalNameKey] as? String else {
+                    return false
+                }
+                return localName.lowercased().hasPrefix(lowerPrefix)
+            }
+            self.result(advertising.map { $0.name })
         }
     }
     
-    func scanWifiNetworks(deviceName: String, proofOfPossession: String) {
-        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession) {
+    func scanWifiNetworks(deviceName: String, proofOfPossession: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) {
             device in
             device?.scanWifiList { wifiList, error in
                 if(error != nil) {
@@ -81,10 +141,28 @@ private class BLEProvisionService: ProvisionService {
             }
         }
     }
-    
-    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String) {
-        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession){
+
+    func customConfigure(deviceName: String, proofOfPossession: String, path: String, data: String, ssid: String, passphrase: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username) {
             device in
+            guard let encodedData = data.data(using: .utf8) else {
+               return self.result("error could not encode data")
+            }
+            device?.sendData(path: path, data: encodedData) {
+                (data, error) in
+                if let error = error {
+                    // Report an error here
+                    NSLog("Failed to configure device. path: \(path), data: \(encodedData) ")
+                    self.result("error: \(error.description)")
+                } else {
+                    if let data = data {
+                        // Check the result here
+                        self.result(String(data:data, encoding: .utf8))
+                    }
+                }
+                device?.disconnect()
+            }
+            /*
             device?.provision(ssid: ssid, passPhrase: passphrase) { status in
                 switch status {
                 case .success:
@@ -96,12 +174,36 @@ private class BLEProvisionService: ProvisionService {
                     NSLog("Failed to provision device. ssid: \(ssid), deviceName: \(deviceName) ")
                     self.result(false)
                 }
+            }*/
+        }
+    }
+    
+    func provision(deviceName: String, proofOfPossession: String, ssid: String, passphrase: String, username: String?) {
+        self.connect(deviceName: deviceName, proofOfPossession: proofOfPossession, username: username){
+            device in
+            device?.provision(ssid: ssid, passPhrase: passphrase) { status in
+                switch status {
+                case .success:
+                    NSLog("Success provisioning device. ssid: \(ssid), deviceName: \(deviceName) ")
+                    self.result(true)
+                    device?.disconnect()
+                case .configApplied:
+                    NSLog("Wifi config applied device. ssid: \(ssid), deviceName: \(deviceName) ")
+                case .failure:
+                    NSLog("Failed to provision device. ssid: \(ssid), deviceName: \(deviceName) ")
+                    self.result(false)
+                    device?.disconnect()
+                }
             }
         }
     }
     
-    private func connect(deviceName: String, proofOfPossession: String, completionHandler: @escaping (ESPDevice?) -> Void) {
-        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure, proofOfPossession: proofOfPossession) { espDevice, error in
+    // The SDK picks Security 0/1/2 from the device's proto-ver response, so
+    // .secure2 here doesn't force it. The username must never be nil: for a
+    // Security 2 device the SDK would then ask a delegate this plugin doesn't
+    // set, and the call would never complete. An empty one fails cleanly.
+    private func connect(deviceName: String, proofOfPossession: String, username: String?, completionHandler: @escaping (ESPDevice?) -> Void) {
+        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure2, proofOfPossession: proofOfPossession, username: username ?? "") { espDevice, error in
             
             if(error != nil) {
                 ESPErrorHandler.handle(error: error!, result: self.result)
@@ -119,6 +221,126 @@ private class BLEProvisionService: ProvisionService {
         }
     }
     
+}
+
+// Long-lived sessions with provisioned devices (e.g. a control service), so a
+// run of requests pays for the BLE connection and Security 2 handshake once
+// rather than per request. Method calls arrive on the main thread and SDK
+// callbacks are moved back to it, so `sessions` needs no lock.
+private class BLESessionStore: NSObject, FlutterStreamHandler {
+    static let shared = BLESessionStore()
+
+    private var sessions: [String: ESPDevice] = [:]
+
+    // Sink for session events to Flutter, while it's listening.
+    private var events: FlutterEventSink?
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        self.events = events
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        events = nil
+        return nil
+    }
+
+    func open(deviceName: String, proofOfPossession: String, username: String?, result: @escaping FlutterResult) {
+        if let device = sessions[deviceName], device.isSessionEstablished() {
+            result(nil)
+            return
+        }
+        sessions.removeValue(forKey: deviceName)?.disconnect()
+
+        // The SDK can report a connection status more than once, but a
+        // FlutterResult may only be called once.
+        var finished = false
+        func finish(_ value: Any?, session: ESPDevice? = nil) {
+            DispatchQueue.main.async {
+                if finished { return }
+                finished = true
+                if let session = session {
+                    self.sessions[deviceName] = session
+                }
+                result(value)
+            }
+        }
+
+        // As in BLEProvisionService.connect, the username must never be nil.
+        ESPProvisionManager.shared.createESPDevice(deviceName: deviceName, transport: .ble, security: .secure2, proofOfPossession: proofOfPossession, username: username ?? "") { espDevice, error in
+            guard let device = espDevice, error == nil else {
+                finish(FlutterError(code: error.map { String($0.code) } ?? "DEVICE_NOT_FOUND", message: error?.description ?? "\(deviceName) not found", details: nil))
+                return
+            }
+            device.bleDelegate = SessionDelegate(deviceName: deviceName, device: device)
+            device.connect { status in
+                switch status {
+                case .connected:
+                    finish(nil, session: device)
+                case let .failedToConnect(error):
+                    finish(FlutterError(code: String(error.code), message: error.description, details: nil))
+                default:
+                    finish(FlutterError(code: "DEVICE_DISCONNECTED", message: nil, details: nil))
+                }
+            }
+        }
+    }
+
+    func send(deviceName: String, path: String, data: String, result: @escaping FlutterResult) {
+        guard let device = sessions[deviceName], device.isSessionEstablished() else {
+            result(FlutterError(code: "NO_SESSION", message: "No open session with \(deviceName)", details: nil))
+            return
+        }
+        guard let encodedData = data.data(using: .utf8) else {
+            result(FlutterError(code: "ENCODING_FAILED", message: "Could not encode data", details: nil))
+            return
+        }
+        device.sendData(path: path, data: encodedData) { response, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    result(FlutterError(code: "SEND_FAILED", message: error.description, details: nil))
+                } else {
+                    result(response.flatMap { String(data: $0, encoding: .utf8) })
+                }
+            }
+        }
+    }
+
+    func close(deviceName: String, result: @escaping FlutterResult) {
+        sessions.removeValue(forKey: deviceName)?.disconnect()
+        result(nil)
+    }
+
+    // Forgets a session once its device disconnects, unless it has already
+    // been replaced.
+    fileprivate func dropSession(deviceName: String, device: ESPDevice) {
+        if sessions[deviceName] === device {
+            sessions.removeValue(forKey: deviceName)
+            events?(["deviceName": deviceName, "event": "disconnected"])
+        }
+    }
+}
+
+// Holds its device weakly: the device holds this delegate strongly.
+private class SessionDelegate: ESPBLEDelegate {
+    let deviceName: String
+    weak var device: ESPDevice?
+
+    init(deviceName: String, device: ESPDevice) {
+        self.deviceName = deviceName
+        self.device = device
+    }
+
+    func peripheralConnected() {}
+
+    func peripheralDisconnected(peripheral: CBPeripheral, error: Error?) {
+        DispatchQueue.main.async {
+            guard let device = self.device else { return }
+            BLESessionStore.shared.dropSession(deviceName: self.deviceName, device: device)
+        }
+    }
+
+    func peripheralFailedToConnect(peripheral: CBPeripheral?, error: Error?) {}
 }
 
 private class ESPErrorHandler {
